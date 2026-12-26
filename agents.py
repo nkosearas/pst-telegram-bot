@@ -31,6 +31,7 @@ def _read(path, default):
 def load(path=None):
     """{"updated": "YYYY-MM-DD" or "", "names": [...]}; empty when the file is missing."""
     data = _read(path or AGENTS_FILE, {})
+    data = data if isinstance(data, dict) else {}
     names = [" ".join(str(n).split()) for n in data.get("names", []) if str(n).strip()]
     seen, unique = set(), []
     for name in names:

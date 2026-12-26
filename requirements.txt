@@ -1,6 +1,7 @@
-python-telegram-bot>=21
-requests>=2.31
-python-dotenv>=1.0
-pillow>=10
-pillow-heif>=0.16
-tzdata
+# Tested with these versions (December 2026). The upper limits stop a surprise big change.
+python-telegram-bot>=22.8,<23
+requests>=2.34.2,<3
+python-dotenv>=1.2.4,<2
+pillow>=13.0.0,<14
+pillow-heif>=1.8.1,<2
+tzdata>=2026.6

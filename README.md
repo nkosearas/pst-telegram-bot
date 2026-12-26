@@ -37,12 +37,22 @@ JANE DOE, INTAKE SPECIALIST
   matches the start of the line), and also tries "CT Corporation System" in case a
   job was typed without the space. It leaves out jobs that already have a service
   comment (served before, not closed yet) and jobs PST received after the photo was
-  taken, and lists those separately as "Not included".
+  taken, and lists those separately as "Not included" or "Not ticked".
+- **Glendale only**: C T Corporation offices in other states have the same name in PST,
+  so a job whose Party to be Served city isn't Glendale is shown but **not ticked**.
+- **Only the newest message's buttons work.** A new photo replaces one that wasn't
+  submitted, and anything not submitted within two hours is forgotten.
+- **"NOT SURE"** in the reply means PST stopped answering after the update was sent. The
+  bot looks for the saved comment first; if it still can't tell, check the job in WebPST.
 - **What it writes** is the comment exactly as you'd type it in WebPST: the
   name and title as the comment text, the service time as the comment time, marked
-  as an attempt and a status report (like your own comments). It doesn't close the job;
+  with all seven comment boxes checked. It also adds the person served and sets the Party
+  to be Served to Ignore, like a hand-made entry in WebPST. It doesn't close the job;
   close it and make the proof of service in WebPST later.
-- No caption? The bot asks "Who did you serve?" and takes your next text as the name.
+- No caption? The bot shows the C T intake staff as buttons (`ct_agents.json`, kept only
+  on the Pi because it holds real names). You can always type a name instead.
+- Website orders: the bot then tells servect.net, and the client's tracking page shows
+  Served (`website_sync.py`).
 
 Tests: `python -m unittest discover -s tests -v` (offline; fakes for Telegram and PST).
 
@@ -72,7 +82,7 @@ searches PST jobs by that address (`ServeeAddress1`) instead.
 
 ```json
 {
-  "ct corporation": "818 West Seventh Street"
+  "ct corporation": "C T Corporation System"
 }
 ```
 
@@ -133,16 +143,16 @@ keep the bot alive automatically (restarting it on crash or reboot).
    source venv/bin/activate
    pip install -r requirements.txt
    ```
-3. Create `.env` on the Pi (copy `.env.example`, fill in real values). This file is
-   git-ignored and never leaves the Pi.
+3. Create `.env` on the Pi (copy `.env.example`, fill in real values), then run
+   `chmod 600 .env` so only your account can read it. It is git-ignored: never commit it.
 4. Install the systemd service:
    ```
    sudo cp deploy/pst-telegram-bot.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now pst-telegram-bot
    ```
-   The service file assumes the repo lives at `/home/pi/pst-telegram-bot` and runs as
-   user `pi` — edit `deploy/pst-telegram-bot.service` first if your username or path
+   The service file assumes the repo lives at `/home/nkosearas/pst-telegram-bot` and runs
+   as user `nkosearas` — edit `deploy/pst-telegram-bot.service` first if your username or path
    differs, then re-copy it and run `sudo systemctl daemon-reload`.
 5. Check it's running / view logs:
    ```
@@ -167,6 +177,9 @@ comments/updates to the same job in the same month don't add extra cost.
 - Firm/city matching is a simple text search against PST fields — unusual spacing or
   abbreviations in `firm`/`city` could cause a mismatch (the bot will tell you if the
   count doesn't line up rather than guessing).
-- No formal "mark as served" status update yet — just a comment.
-- Runs on your PC only; if this machine is off, texts won't be processed until it's
-  back on and `bot.py` is running again.
+- Jobs aren't closed for you; close them in WebPST.
+- Jobs for National Registered Agents, Inc. are served at the same Glendale office but
+  have a different name in PST, so the photo flow doesn't list them.
+- A photo waiting for Submit is kept in memory only: after a restart, send it again.
+- If the Pi or its internet is down, messages wait at Telegram and are handled when it's
+  back.

@@ -143,6 +143,13 @@ class FakePst:
 
     def search_jobs(self, **params):
         self.searches.append(params)
+        if "ServeeCity" in params:
+            return [j for j in self.all_jobs() if j["JobNumber"] not in self.elsewhere]
+        return self.all_jobs()
+
+    elsewhere = ()  # job numbers PST does not have in Glendale
+
+    def all_jobs(self):
         return [dict(j) for j in JOBS] + [{"JobNumber": 546, "ReceivedDateTime": "11/9/2026  8:00 am", "ServeeFullNameAndAddress": "Beta LLC, C T Corporation System"}]
 
     def get_comments(self, number):
@@ -296,10 +303,10 @@ class ChatFlow(unittest.TestCase):
         self.assertIn("Not ticked: #545 came into PST after the photo was taken", text)
         self.assertEqual(buttons(markup), ["✅ #541 Acme Widgets", "⬜ #545 Late Order Inc.", "✅ #546 Beta LLC", "Submit (2)", "Cancel"],
                          "a job received after the photo is offered, but not ticked")
-        self.assertEqual(self.pst.searches, [
-            {"ServerSerialNumber": 4, "ServeeAddress1": "C T Corporation System", "SearchPurpose": "UnfinishedJobs"},
-            {"ServerSerialNumber": 4, "ServeeAddress1": "CT Corporation System", "SearchPurpose": "UnfinishedJobs"},
-        ], "searches both ways the agent's name is typed in PST")
+        self.assertCountEqual(self.pst.searches, [
+            {"ServerSerialNumber": 4, "ServeeAddress1": name, "SearchPurpose": "UnfinishedJobs", **city}
+            for name in ("C T Corporation System", "CT Corporation System") for city in ({}, {"ServeeCity": "Glendale"})
+        ], "searches both ways the agent's name is typed in PST, and which of those are in Glendale")
         self.assertEqual(self.pst.added, [], "nothing written before confirming")
 
         # Leave #546 out, then confirm.

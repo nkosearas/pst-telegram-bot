@@ -1,17 +1,20 @@
+import asyncio
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import agents
 from locations import load_locations
 from message_parser import ParseError, parse_message
 import photo_service
-from pst_client import PstApiError, PstClient
+from pst_client import PstApiError, PstClient, PstUncertainError
 import website_sync
 
 load_dotenv()
@@ -22,6 +25,19 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+
+class HideToken(logging.Formatter):
+    """Last line of defence: error details can quote the bot token, so blank it out."""
+
+    def format(self, record):
+        text = super().format(record)
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        return text.replace(token, "<bot token>") if token else text
+
+
+for _handler in logging.getLogger().handlers:
+    _handler.setFormatter(HideToken("%(asctime)s %(levelname)s %(message)s"))
+
 ALLOWED_USER_ID = int(os.environ["TELEGRAM_ALLOWED_USER_ID"])
 SERVER_SERIAL_NUMBER = int(os.environ["PST_SERVER_SERIAL_NUMBER"])
 
@@ -31,7 +47,7 @@ pst = PstClient(
     dbs_code=os.environ["PST_DBS_CODE"],
 )
 
-# chat_id -> {"jobs": [...], "parsed": {...}}
+# chat_id -> {"created": time, "jobs": [...], "parsed": {...}}
 pending_confirmations = {}
 
 # chat_id -> photo service waiting for a name or a confirm:
@@ -39,18 +55,38 @@ pending_confirmations = {}
 #  "served_at": datetime, "time_from_photo": bool, "recipient": str or None, "address": str}
 photo_pending = {}
 
-# A photo that was never submitted is forgotten after this long, so a "yes" typed
-# hours later can't apply an old photo to that day's job list.
+# A photo or text that was never submitted is forgotten after this long, so a "yes" typed
+# hours later can't apply an old one to that day's job list.
 PHOTO_PENDING_SECONDS = 2 * 60 * 60
+PST_LOOKUPS_AT_ONCE = 4
+TELEGRAM_MAX = 4000  # Telegram refuses messages over 4,096 characters
 YES_WORDS = ("yes", "y", "confirm", "submit")
 
 
-def _current_photo(chat_id):
-    pending = photo_pending.get(chat_id)
+def _unexpired(store, chat_id):
+    pending = store.get(chat_id)
     if pending is not None and time.time() - pending.get("created", 0) > PHOTO_PENDING_SECONDS:
-        photo_pending.pop(chat_id, None)
+        store.pop(chat_id, None)
         return None
     return pending
+
+
+def _current_photo(chat_id):
+    return _unexpired(photo_pending, chat_id)
+
+
+def _fit(text):
+    return text if len(text) <= TELEGRAM_MAX else text[:TELEGRAM_MAX] + "\n(cut short: too long for Telegram)"
+
+
+async def _screen(call):
+    """Run a Telegram call that only tidies the screen. If Telegram refuses it (a second tap,
+    or a tap that waited out a Wi-Fi drop), the real work must still go on."""
+    try:
+        await call
+    except TelegramError as exc:
+        # The Pi's health check counts "TimedOut" and "NetworkError" in this log: keep the type name.
+        logger.warning("Telegram refused a screen update: %s: %s", type(exc).__name__, exc)
 
 
 def _is_authorized(update: Update) -> bool:
@@ -145,7 +181,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        jobs = pst.search_jobs(
+        jobs = await asyncio.to_thread(
+            pst.search_jobs,
             ServerSerialNumber=SERVER_SERIAL_NUMBER,
             ServeeAddress1=address,
             ServeeCity=parsed["city"],
@@ -168,7 +205,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    pending_confirmations[chat_id] = {"jobs": jobs, "parsed": parsed}
+    pending_confirmations[chat_id] = {"created": time.time(), "jobs": jobs, "parsed": parsed}
     photo_pending.pop(chat_id, None)
     job_list = "\n".join(f"  #{j['JobNumber']} — {j.get('ServeeLastFirstMiddle', '')}" for j in jobs)
     await update.message.reply_text(
@@ -180,21 +217,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _confirm_and_update(chat_id, update):
-    pending = pending_confirmations.pop(chat_id, None)
+    pending = _unexpired(pending_confirmations, chat_id)
+    pending_confirmations.pop(chat_id, None)
     if not pending:
         await update.message.reply_text("Nothing waiting to confirm.")
         return
 
     parsed = pending["parsed"]
     comment_text = f"Served to {parsed['recipient']}, {parsed['title']} at {parsed['time']}."
-    comment_datetime = datetime.now().strftime("%m/%d/%Y %I:%M%p")
+    comment_datetime = datetime.now(photo_service.PACIFIC).strftime("%m/%d/%Y %I:%M%p")
 
-    updated, failed = [], []
+    updated, unsure, failed = [], [], []
     for job in pending["jobs"]:
         job_number = job["JobNumber"]
         try:
-            pst.add_comment(job_number, comment_text, comment_datetime)
+            await asyncio.to_thread(pst.add_comment, job_number, comment_text, comment_datetime)
             updated.append(job_number)
+        except PstUncertainError:
+            unsure.append(job_number)
         except PstApiError as exc:
             failed.append((job_number, str(exc)))
         except Exception as exc:
@@ -204,12 +244,34 @@ async def _confirm_and_update(chat_id, update):
     lines = []
     if updated:
         lines.append("Updated: " + ", ".join(f"#{n}" for n in updated))
+    if unsure:
+        lines.append(_unsure_line(unsure))
     if failed:
         lines.append("Failed: " + ", ".join(f"#{n} ({err})" for n, err in failed))
-    await update.message.reply_text("\n".join(lines) if lines else "Nothing was updated.")
+    await update.message.reply_text(_fit("\n".join(lines)) if lines else "Nothing was updated.")
+
+
+def _unsure_line(numbers):
+    return ("NOT SURE (PST stopped answering, it may or may not be saved): " + ", ".join(f"#{n}" for n in numbers)
+            + ". Check in WebPST before sending again.")
 
 
 # ---------------------------------------------------------------- photo + name
+
+def _find_photo_jobs(address):
+    """(open jobs at this agent, comments by job, numbers of the jobs in Glendale)."""
+    variants = photo_service.address_variants(address)
+    searches = [{"ServerSerialNumber": SERVER_SERIAL_NUMBER, "ServeeAddress1": variant,
+                 "SearchPurpose": "UnfinishedJobs", **city}
+                for city in ({}, {"ServeeCity": photo_service.DEFAULT_CITY}) for variant in variants]
+    with ThreadPoolExecutor(PST_LOOKUPS_AT_ONCE) as pool:
+        found = list(pool.map(lambda search: pst.search_jobs(**search), searches))
+        jobs = photo_service.merge_jobs(*found[:len(variants)])
+        numbers = [job["JobNumber"] for job in jobs]
+        comments = dict(zip(numbers, pool.map(pst.get_comments, numbers)))
+    nearby = {job["JobNumber"] for job in photo_service.merge_jobs(*found[len(variants):])}
+    return jobs, comments, nearby
+
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """A photo taken at the registered agent, captioned with who was served."""
@@ -218,6 +280,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = update.effective_chat.id
     message = update.message
+    # A new photo replaces anything still waiting, so a later "yes" can't apply the old one.
+    photo_pending.pop(chat_id, None)
+    pending_confirmations.pop(chat_id, None)
 
     try:
         if message.document:
@@ -247,15 +312,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        jobs = photo_service.merge_jobs(*[
-            pst.search_jobs(
-                ServerSerialNumber=SERVER_SERIAL_NUMBER,
-                ServeeAddress1=variant,
-                SearchPurpose="UnfinishedJobs",
-            )
-            for variant in photo_service.address_variants(address)
-        ])
-        comments = {job["JobNumber"]: pst.get_comments(job["JobNumber"]) for job in jobs}
+        jobs, comments, nearby = await asyncio.to_thread(_find_photo_jobs, address)
     except PstApiError as exc:
         await message.reply_text(f"PST API error: {exc}\nNothing was updated.")
         return
@@ -267,17 +324,21 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     eligible, skipped = photo_service.eligible_jobs(jobs, comments, served_at)
     late = [job for job, reason in skipped if reason == photo_service.LATE_REASON]
     skipped = [(job, reason) for job, reason in skipped if reason != photo_service.LATE_REASON]
-    if not eligible and not late:
+    elsewhere = [job for job in photo_service.merge_jobs(eligible, late) if job["JobNumber"] not in nearby]
+    eligible = [job for job in eligible if job["JobNumber"] in nearby]
+    late = [job for job in late if job["JobNumber"] in nearby]
+    if not eligible and not late and not elsewhere:
         lines = [f"No open jobs at {address} are waiting for service. Nothing was updated."]
         lines += [f"  {photo_service.job_label(job)}: {reason}" for job, reason in skipped]
-        await message.reply_text("\n".join(lines))
+        await message.reply_text(_fit("\n".join(lines)))
         return
 
     photo_pending[chat_id] = {
         "created": time.time(),
-        "jobs": photo_service.merge_jobs(eligible, late),
+        "jobs": photo_service.merge_jobs(eligible, late, elsewhere),
         "selected": {job["JobNumber"] for job in eligible},
         "late": [job["JobNumber"] for job in late],
+        "elsewhere": [job["JobNumber"] for job in elsewhere],
         "skipped": skipped,
         "served_at": served_at,
         "time_from_photo": taken_at is not None,
@@ -326,7 +387,7 @@ async def _ask_who(chat_id, reply):
     note = agents.age_note(listed["updated"])
     if note:
         lines.append("⚠️ " + note)
-    await reply("\n".join(lines), reply_markup=_name_keyboard(pending["names"]))
+    _remember_message(pending, await reply("\n".join(lines), reply_markup=_name_keyboard(pending["names"])))
 
 
 async def names_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -355,6 +416,7 @@ def _photo_summary(pending):
         when = (f"{photo_service.friendly_time(served_at)} (when you sent it; the photo had no date. "
                 "Send it as a File next time to use the photo's own time)")
     count = len(pending["selected"])
+    ticked = "are all selected" if not pending.get("elsewhere") else f"in {photo_service.DEFAULT_CITY} are selected"
     first, last = photo_service.split_name(pending["recipient"])
     lines = [
         f"Served: {pending['recipient']}",
@@ -362,7 +424,7 @@ def _photo_summary(pending):
         f"Served person entry: First \"{first}\", Last \"{last}\", Intake Specialist, "
         "CORPORATE - REGISTERED AGENT",
         "",
-        f"Which jobs should get this? Your open {pending['address']} jobs are all selected. "
+        f"Which jobs should get this? Your open {pending['address']} jobs {ticked}. "
         f"Tap a job to unselect it (tap again to put it back), then tap Submit. "
         f"{count} selected now.",
     ]
@@ -370,11 +432,15 @@ def _photo_summary(pending):
         lines.append("")
         lines.append("Not ticked: " + ", ".join(f"#{n}" for n in pending["late"])
                      + " came into PST after the photo was taken. Tap to include if you did serve it.")
+    if pending.get("elsewhere"):
+        lines.append("")
+        lines.append("Not ticked: " + ", ".join(f"#{n}" for n in pending["elsewhere"])
+                     + f" not at the {photo_service.DEFAULT_CITY} office in PST. Tap to include if you did serve it here.")
     if pending["skipped"]:
         lines.append("")
         lines.append("Not included:")
         lines += [f"  {photo_service.job_label(job)}: {reason}" for job, reason in pending["skipped"]]
-    return "\n".join(lines)
+    return _fit("\n".join(lines))
 
 
 def _photo_keyboard(pending):
@@ -392,7 +458,17 @@ def _photo_keyboard(pending):
 
 async def _show_photo_summary(chat_id, reply):
     pending = photo_pending[chat_id]
-    await reply(_photo_summary(pending), reply_markup=_photo_keyboard(pending))
+    _remember_message(pending, await reply(_photo_summary(pending), reply_markup=_photo_keyboard(pending)))
+
+
+def _remember_message(pending, sent):
+    """Only the newest message's buttons count: an older one shows another photo or name."""
+    pending["message_id"] = getattr(sent, "message_id", None)
+
+
+def _is_old_message(pending, query):
+    shown = getattr(query.message, "message_id", None)
+    return None not in (shown, pending.get("message_id")) and shown != pending["message_id"]
 
 
 async def handle_photo_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -403,11 +479,15 @@ async def handle_photo_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     chat_id = update.effective_chat.id
     pending = _current_photo(chat_id)
     data = query.data or ""
+    if pending is not None and _is_old_message(pending, query):
+        await _screen(query.answer("This is an older message. Use the buttons on the newest one."))
+        await _screen(query.edit_message_reply_markup(None))
+        return
     if pending is not None and pending["recipient"] is None and data.startswith("n:"):
         names = pending.get("names") or []
         index = int(data[2:]) if data[2:].isdigit() else -1
         if not 0 <= index < len(names):
-            await query.answer("That list is out of date. Send the photo again.")
+            await _screen(query.answer("That list is out of date. Send the photo again."))
             return
         name = names[index]
         pending["recipient"] = agents.recipient_for(name)
@@ -415,34 +495,52 @@ async def handle_photo_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             agents.record_pick(name)
         except OSError:
             logger.warning("Could not save the name pick count")
-        await query.answer(name.title())
-        await query.edit_message_text(f"Served: {pending['recipient']}")
+        await _screen(query.answer(name.title()))
+        await _screen(query.edit_message_text(f"Served: {pending['recipient']}"))
         await _show_photo_summary(chat_id, query.message.reply_text)
         return
     if pending is None or (pending["recipient"] is None and data != "x"):
-        await query.answer("This one is finished or expired. Send the photo again.")
-        await query.edit_message_reply_markup(None)
+        await _screen(query.answer("This one is finished or expired. Send the photo again."))
+        await _screen(query.edit_message_reply_markup(None))
         return
     if data == "x":
         photo_pending.pop(chat_id, None)
-        await query.answer("Cancelled")
+        await _screen(query.answer("Cancelled"))
         await query.edit_message_text("Cancelled. Nothing was updated.")
         return
     if data == "ok":
-        await query.answer("Updating PST...")
-        await query.edit_message_reply_markup(None)
+        await _screen(query.answer("Updating PST..."))
+        await _screen(query.edit_message_reply_markup(None))
         await _apply_photo_service(chat_id, query.message.reply_text)
         return
     if data.startswith("t:"):
-        number = int(data[2:])
+        number = int(data[2:]) if data[2:].isdigit() else None
         if number in pending["selected"]:
             pending["selected"].discard(number)
-        else:
+        elif number in {job["JobNumber"] for job in pending["jobs"]}:
             pending["selected"].add(number)
-        await query.answer()
+        await _screen(query.answer())
         await query.edit_message_text(_photo_summary(pending), reply_markup=_photo_keyboard(pending))
         return
     await query.answer()
+
+
+def _record_service(number, recipient, when):
+    """Write one job to PST. True when the served person was added too, not just the comment."""
+    servees = pst.get_servees(number)
+    body, added_person = photo_service.service_update_body(number, recipient, when, recipient, servees)
+    try:
+        pst.update_job(body)
+    except PstUncertainError:
+        # PST went quiet after the update was sent. None of these jobs had a service comment
+        # before, so if one is there now, it was saved.
+        try:
+            saved = photo_service.already_served(pst.get_comments(number))
+        except PstApiError:
+            saved = False
+        if not saved:
+            raise
+    return added_person
 
 
 async def _apply_photo_service(chat_id, reply):
@@ -451,18 +549,18 @@ async def _apply_photo_service(chat_id, reply):
         await reply("No jobs selected. Nothing was updated.")
         return
     when = photo_service.pst_datetime(pending["served_at"])
-    updated, failed, comment_only = [], [], []
+    updated, unsure, failed, comment_only = [], [], [], []
     for job in pending["jobs"]:
         number = job["JobNumber"]
         if number not in pending["selected"]:
             continue
         try:
-            servees = pst.get_servees(number)
-            body, added_person = photo_service.service_update_body(number, pending["recipient"], when, pending["recipient"], servees)
-            pst.update_job(body)
+            added_person = await asyncio.to_thread(_record_service, number, pending["recipient"], when)
             updated.append(number)
             if not added_person:
                 comment_only.append(number)
+        except PstUncertainError:
+            unsure.append(number)
         except PstApiError as exc:
             failed.append((number, str(exc)))
         except Exception:
@@ -481,16 +579,18 @@ async def _apply_photo_service(chat_id, reply):
         lines.append("Close the job(s) and make the proof in WebPST when you're back at your computer.")
         # Website orders: show Served on the client's tracking page. Never undoes the PST update.
         try:
-            results = website_sync.report_served(updated, pending["served_at"], pending["recipient"], pending.get("location") or "C T Corporation System")
+            results = await asyncio.to_thread(website_sync.report_served, updated, pending["served_at"], pending["recipient"], pending.get("location") or "C T Corporation System")
             lines.append(website_sync.summary(results))
         except website_sync.WebsiteSyncError as exc:
             lines.append(f"Website tracking not updated: {exc}. Set Served in ServeCT Orders if it's a website order.")
         except Exception:
             logger.exception("Website sync failed")
             lines.append("Website tracking not updated (unexpected error). Set Served in ServeCT Orders if it's a website order.")
+    if unsure:
+        lines.append(_unsure_line(unsure))
     if failed:
         lines.append("FAILED (not updated): " + ", ".join(f"#{n} ({err})" for n, err in failed))
-    await reply("\n".join(lines) if lines else "Nothing was updated.")
+    await reply(_fit("\n".join(lines)) if lines else "Nothing was updated.")
 
 
 async def on_error(update, context):
@@ -510,13 +610,15 @@ def main():
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     app = Application.builder().token(token).build()
     app.add_error_handler(on_error)
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("names", names_command))
-    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE | filters.Document.FileExtension("heic"), handle_photo))
+    # New messages only. Editing an old message used to crash the bot's reply.
+    new = filters.UpdateType.MESSAGE
+    app.add_handler(CommandHandler("start", start, new))
+    app.add_handler(CommandHandler("names", names_command, new))
+    app.add_handler(MessageHandler(new & (filters.PHOTO | filters.Document.IMAGE | filters.Document.FileExtension("heic")), handle_photo))
     app.add_handler(CallbackQueryHandler(handle_photo_button))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(new & filters.TEXT & ~filters.COMMAND, handle_message))
     logger.info("Bot starting, polling for messages...")
-    app.run_polling()
+    app.run_polling(allowed_updates=["message", "callback_query"])
 
 
 if __name__ == "__main__":

@@ -25,6 +25,9 @@ _OFFSET_TIME_ORIGINAL = 36881
 _DATETIME = 306
 
 DEFAULT_LOCATION = "ct corporation"
+# C T offices in other states have the same name on address line 1. Only jobs in this
+# city are ticked for him; the rest are shown unticked.
+DEFAULT_CITY = "Glendale"
 
 # Jobs PST received after the photo was taken are shown unticked, not hidden: the
 # received time can be wrong (it was 8 hours late on website jobs until plugin 1.6.9).

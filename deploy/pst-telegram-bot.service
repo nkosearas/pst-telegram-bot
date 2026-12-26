@@ -11,6 +11,12 @@ EnvironmentFile=/home/nkosearas/pst-telegram-bot/.env
 ExecStart=/home/nkosearas/pst-telegram-bot/venv/bin/python /home/nkosearas/pst-telegram-bot/bot.py
 Restart=always
 RestartSec=5
+# The bot may write only in its own folder, and can never gain more rights.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/nkosearas/pst-telegram-bot
 
 [Install]
 WantedBy=multi-user.target
