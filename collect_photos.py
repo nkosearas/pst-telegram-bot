@@ -26,6 +26,9 @@ WAITING = re.compile(r"\d{10,25}-[0-9a-f]{12}\.json")
 JOB = re.compile(r"\d{4,12}")
 EXTENSIONS = (".jpg", ".png", ".heic", ".webp")
 SSH_SECONDS = 180
+# A scheduled task finds Windows' own ssh first, and that one refuses ~/.ssh/config unless its
+# Windows permissions are exactly right. Git's ssh, the one used by hand, doesn't mind.
+GIT_SSH = Path(r"C:\Program Files\Git\usr\bin\ssh.exe")
 
 logger = logging.getLogger("collect_photos")
 
@@ -36,10 +39,12 @@ class CollectError(Exception):
 
 def ssh_runner(host):
     """A function that runs one command on the Pi and returns its output as bytes."""
+    ssh = str(GIT_SSH) if GIT_SSH.exists() else "ssh"
+
     def run(command):
         try:
             done = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, command],
+                [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, command],
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=SSH_SECONDS,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired) as exc:

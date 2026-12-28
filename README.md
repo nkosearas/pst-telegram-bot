@@ -79,7 +79,7 @@ Desktop\returns\2026\2026000634\2026000634-served-2026-12-28-1229.jpg
 - Jobs PST refused get no photo. "NOT SURE" jobs do. The older text format has no photo.
 
 Setting up the computer (once): it needs this repo with its `.venv`, and `ssh pi` working
-with a key (`Host pi` in `~/.ssh/config`). Then:
+with a key (`Host pi` in `~/.ssh/config`), using the ssh that comes with Git for Windows. Then:
 
 ```
 powershell -ExecutionPolicy Bypass -File deploy\install-photo-pickup.ps1
