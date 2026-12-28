@@ -6,3 +6,6 @@ venv/
 ct_agents.json
 ct_agents_usage.json
 *.tmp
+served_photos/
+*.log
+*.log.1

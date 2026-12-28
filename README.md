@@ -54,7 +54,40 @@ JANE DOE, INTAKE SPECIALIST
 - Website orders: the bot then tells servect.net, and the client's tracking page shows
   Served (`website_sync.py`).
 
+- The photo itself is then filed in each job's folder on the computer: see below.
+
 Tests: `python -m unittest discover -s tests -v` (offline; fakes for Telegram and PST).
+
+## The photo goes in the job's folder
+
+After Submit, the photo is added to the folder of every job that was updated, on Nick's
+Windows computer:
+
+```
+Desktop\returns\2026\2026000634\2026000634-served-2026-12-28-1229.jpg
+```
+
+- A missing job (or year) folder is made. Files already there are never changed. The year
+  is the first four digits of the job number; the date in the name is the time of service.
+- The photo is the original file as sent, so a photo sent as a File keeps its own date
+  inside. A HEIC photo stays HEIC.
+- **How it gets there:** the bot saves the photo and its job numbers on the Pi in
+  `served_photos/` (`photo_outbox.py`). Every 10 minutes the computer collects what is
+  waiting over SSH (`collect_photos.py`), checks each copy, and removes it from the Pi.
+- **Computer off?** Photos wait on the Pi. If one has waited more than a day, the bot
+  says so in its next reply.
+- Jobs PST refused get no photo. "NOT SURE" jobs do. The older text format has no photo.
+
+Setting up the computer (once): it needs this repo with its `.venv`, and `ssh pi` working
+with a key (`Host pi` in `~/.ssh/config`). Then:
+
+```
+powershell -ExecutionPolicy Bypass -File deploy\install-photo-pickup.ps1
+```
+
+That makes the Windows scheduled task "ServeCT served photos". What it filed, and any
+problem, is in `collect_photos.log` in this folder. To run it by hand:
+`python collect_photos.py`.
 
 ## Text format (older, still works)
 

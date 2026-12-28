@@ -13,6 +13,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 import agents
 from locations import load_locations
 from message_parser import ParseError, parse_message
+import photo_outbox
 import photo_service
 from pst_client import PstApiError, PstClient, PstUncertainError
 import website_sync
@@ -52,7 +53,8 @@ pending_confirmations = {}
 
 # chat_id -> photo service waiting for a name or a confirm:
 # {"jobs": [...], "selected": set(job numbers), "skipped": [(job, reason)],
-#  "served_at": datetime, "time_from_photo": bool, "recipient": str or None, "address": str}
+#  "served_at": datetime, "time_from_photo": bool, "recipient": str or None, "address": str,
+#  "image": bytes}
 photo_pending = {}
 
 # A photo or text that was never submitted is forgotten after this long, so a "yes" typed
@@ -345,6 +347,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "sent_at": sent_at,
         "recipient": recipient,
         "address": address,
+        "image": image_bytes,
     }
     if recipient is None:
         await _ask_who(chat_id, message.reply_text)
@@ -586,6 +589,14 @@ async def _apply_photo_service(chat_id, reply):
         except Exception:
             logger.exception("Website sync failed")
             lines.append("Website tracking not updated (unexpected error). Set Served in ServeCT Orders if it's a website order.")
+    if updated or unsure:
+        # Never undoes the PST update. A "not sure" job was served too, so it keeps its photo.
+        try:
+            await asyncio.to_thread(photo_outbox.save, pending["image"], updated + unsure, pending["served_at"])
+            lines.append(photo_outbox.summary(updated + unsure))
+        except Exception:
+            logger.exception("Could not save the photo for the returns folder")
+            lines.append("Photo NOT saved for the returns folder. Add it to the job folder(s) by hand.")
     if unsure:
         lines.append(_unsure_line(unsure))
     if failed:

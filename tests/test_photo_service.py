@@ -26,6 +26,7 @@ os.environ.update({
 from PIL import Image  # noqa: E402
 
 import agents  # noqa: E402
+import photo_outbox  # noqa: E402
 import photo_service  # noqa: E402
 from photo_service import PACIFIC  # noqa: E402
 
@@ -241,6 +242,7 @@ class ChatFlow(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         agents.AGENTS_FILE = os.path.join(self.dir, "ct_agents.json")
         agents.USAGE_FILE = os.path.join(self.dir, "ct_agents_usage.json")
+        photo_outbox.OUTBOX = os.path.join(self.dir, "served_photos")
 
     def names(self, *names):
         with open(agents.AGENTS_FILE, "w", encoding="utf-8") as fh:
